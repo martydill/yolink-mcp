@@ -2,226 +2,215 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
-	"os"
+	"regexp"
+	"sync"
 	"time"
-
-	"github.com/sirupsen/logrus"
 )
 
 const (
-	YoLinkAPIBaseURL = "https://api.yosmart.com/open/yolink/v2/api"
-	YoLinkTokenURL   = "https://api.yosmart.com/open/yolink/token"
+	defaultAPIURL   = "https://api.yosmart.com/open/yolink/v2/api"
+	defaultTokenURL = "https://api.yosmart.com/open/yolink/token"
+
+	// maxResponseBytes caps how much of an API response is read into memory.
+	maxResponseBytes = 8 << 20
+	// maxErrorBodyBytes caps how much of an error body is echoed in errors/logs.
+	maxErrorBodyBytes = 512
+	// tokenExpiryMargin refreshes the token slightly before it actually expires.
+	tokenExpiryMargin = 60 * time.Second
 )
 
-type YoLinkClient struct {
+// deviceTypePattern restricts device types (which are interpolated into API
+// method names) to plain identifiers.
+var deviceTypePattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// ErrDeviceNotFound is returned when a device ID is not in the account.
+var ErrDeviceNotFound = errors.New("device not found")
+
+// Client is a YoLink cloud API client. It is safe for concurrent use.
+type Client struct {
 	clientID     string
 	clientSecret string
-	accessToken  string
-	tokenExpiry  time.Time
+	apiURL       string
+	tokenURL     string
 	httpClient   *http.Client
+	logger       *slog.Logger
+
+	mu          sync.Mutex
+	accessToken string
+	tokenExpiry time.Time
 }
 
-func NewYoLinkClient() (*YoLinkClient, error) {
-	clientID := os.Getenv("YOLINK_CLIENT_ID")
-	clientSecret := os.Getenv("YOLINK_CLIENT_SECRET")
-
-	if clientID != "" {
-		logrus.Infof("Creating YoLink client with ClientID: [SET] (len: %d)", len(clientID))
-	} else {
-		logrus.Info("Creating YoLink client with ClientID: [NOT SET]")
-	}
-	if clientSecret != "" {
-		logrus.Infof("ClientSecret: [SET] (len: %d)", len(clientSecret))
-	} else {
-		logrus.Info("ClientSecret: [NOT SET]")
-	}
-
+// NewClient returns a client using the given UAC credentials.
+func NewClient(clientID, clientSecret string, logger *slog.Logger) (*Client, error) {
 	if clientID == "" || clientSecret == "" {
-		logrus.Error("Missing required environment variables")
-		return nil, fmt.Errorf("YOLINK_CLIENT_ID and YOLINK_CLIENT_SECRET environment variables are required")
+		return nil, errors.New("client ID and client secret are required")
 	}
-
-	logrus.Info("YoLink client created successfully")
-	return &YoLinkClient{
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Client{
 		clientID:     clientID,
 		clientSecret: clientSecret,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		apiURL:       defaultAPIURL,
+		tokenURL:     defaultTokenURL,
+		httpClient:   &http.Client{Timeout: 30 * time.Second},
+		logger:       logger,
 	}, nil
 }
 
-func (c *YoLinkClient) authenticate() error {
+// token returns a valid access token, authenticating if necessary.
+func (c *Client) token(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if c.accessToken != "" && time.Now().Before(c.tokenExpiry) {
-		return nil // Token is still valid
+		return c.accessToken, nil
 	}
 
-	logrus.Info("Authenticating with YoLink API...")
+	c.logger.Info("authenticating with YoLink API")
 
-	payload := map[string]string{
+	body, err := json.Marshal(map[string]string{
 		"grant_type":    "client_credentials",
 		"client_id":     c.clientID,
 		"client_secret": c.clientSecret,
-	}
-
-	jsonData, err := json.Marshal(payload)
+	})
 	if err != nil {
-		return fmt.Errorf("failed to marshal auth payload: %w", err)
+		return "", fmt.Errorf("marshal auth payload: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", YoLinkTokenURL, bytes.NewReader(jsonData))
+	var auth authResponse
+	if err := c.post(ctx, c.tokenURL, "", body, &auth); err != nil {
+		return "", fmt.Errorf("authenticate: %w", err)
+	}
+	if auth.AccessToken == "" {
+		return "", errors.New("authenticate: response contained no access token")
+	}
+
+	lifetime := time.Duration(auth.ExpiresIn)*time.Second - tokenExpiryMargin
+	if lifetime < 0 {
+		lifetime = 0
+	}
+	c.accessToken = auth.AccessToken
+	c.tokenExpiry = time.Now().Add(lifetime)
+
+	c.logger.Info("authenticated with YoLink API")
+	return c.accessToken, nil
+}
+
+// post sends a JSON POST request and decodes a JSON response into out.
+func (c *Client) post(ctx context.Context, endpoint, bearer string, body []byte, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("failed to create auth request: %w", err)
+		return fmt.Errorf("create request: %w", err)
 	}
-
-	req.Header.Add("Content-Type", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to authenticate: %w", err)
+		return fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
+	limited := io.LimitReader(resp.Body, maxResponseBytes)
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		logrus.WithField("status_code", resp.StatusCode).WithField("response_body", string(body)).Error("Authentication failed")
-		return fmt.Errorf("authentication failed with status %d: %s", resp.StatusCode, string(body))
+		snippet, _ := io.ReadAll(io.LimitReader(limited, maxErrorBodyBytes))
+		c.logger.Error("YoLink API request failed",
+			"status", resp.StatusCode, "body", string(snippet))
+		return fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 
-	var authResp YoLinkAuthResponse
-	if err := json.NewDecoder(resp.Body).Decode(&authResp); err != nil {
-		return fmt.Errorf("failed to decode auth response: %w", err)
+	if err := json.NewDecoder(limited).Decode(out); err != nil {
+		return fmt.Errorf("decode response: %w", err)
 	}
-
-	c.accessToken = authResp.AccessToken
-	c.tokenExpiry = time.Now().Add(time.Duration(authResp.ExpiresIn) * time.Second)
-
-	logrus.Info("Successfully authenticated with YoLink API")
 	return nil
 }
 
-func (c *YoLinkClient) makeRequest(payload map[string]interface{}) (*http.Response, error) {
-	if err := c.authenticate(); err != nil {
-		return nil, err
-	}
-
-	requestURL := YoLinkAPIBaseURL
-
-	var reqBody io.Reader
-	if payload != nil {
-		jsonData, err := json.Marshal(payload)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal request payload: %w", err)
-		}
-		reqBody = bytes.NewReader(jsonData)
-	}
-
-	req, err := http.NewRequest("POST", requestURL, reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.accessToken))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
-	}
-
-	return resp, nil
-}
-
-func (c *YoLinkClient) GetDevices() ([]YoLinkDevice, error) {
-	logrus.Info("Fetching device list from YoLink API")
-
-	payload := map[string]interface{}{
-		"method":    "Home.getDeviceList",
-		"timestamp": time.Now().Unix(),
-	}
-
-	resp, err := c.makeRequest(payload)
+// call invokes a YoLink API method and decodes the response envelope.
+func call[T any](ctx context.Context, c *Client, payload map[string]any) (*apiResponse[T], error) {
+	tok, err := c.token(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	payload["time"] = time.Now().UnixMilli()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		logrus.WithField("status_code", resp.StatusCode).WithField("method", "Home.getDeviceList").WithField("response_body", string(body)).Error("API request failed")
-		return nil, fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body))
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	var deviceResp YoLinkDeviceListResponse
-	if err := json.NewDecoder(resp.Body).Decode(&deviceResp); err != nil {
-		return nil, fmt.Errorf("failed to decode device list response: %w", err)
+	var resp apiResponse[T]
+	if err := c.post(ctx, c.apiURL, tok, body, &resp); err != nil {
+		return nil, err
 	}
-
-	if deviceResp.Code != "000000" {
-		return nil, fmt.Errorf("API error: %s - %s", deviceResp.Code, deviceResp.Message)
+	if resp.Code != apiSuccessCode {
+		return nil, fmt.Errorf("YoLink API error %s: %s", resp.Code, resp.Desc)
 	}
-
-	logrus.Infof("Successfully fetched %d devices", len(deviceResp.Data.Devices))
-	return deviceResp.Data.Devices, nil
+	return &resp, nil
 }
 
-func (c *YoLinkClient) GetDeviceStatus(deviceID string) (map[string]interface{}, error) {
-	logrus.Infof("Fetching status for device %s", deviceID)
-
-	// First get the device list to get the device's token and type
-	devices, err := c.GetDevices()
+func (c *Client) listDevices(ctx context.Context) ([]apiDevice, error) {
+	resp, err := call[deviceListData](ctx, c, map[string]any{"method": "Home.getDeviceList"})
 	if err != nil {
-		return nil, fmt.Errorf("failed to get devices: %w", err)
+		return nil, fmt.Errorf("Home.getDeviceList: %w", err)
+	}
+	return resp.Data.Devices, nil
+}
+
+// GetDevices returns all devices in the account (without device tokens).
+func (c *Client) GetDevices(ctx context.Context) ([]Device, error) {
+	devices, err := c.listDevices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Device, 0, len(devices))
+	for _, d := range devices {
+		out = append(out, d.public())
+	}
+	c.logger.Info("fetched device list", "count", len(out))
+	return out, nil
+}
+
+// GetDeviceStatus returns the current state of the given device.
+func (c *Client) GetDeviceStatus(ctx context.Context, deviceID string) (map[string]any, error) {
+	devices, err := c.listDevices(ctx)
+	if err != nil {
+		return nil, err
 	}
 
-	// Find the specific device
-	var deviceToken string
-	var deviceType string
-	for _, device := range devices {
-		if device.DeviceID == deviceID {
-			deviceToken = device.Token
-			deviceType = device.DeviceType
+	var device *apiDevice
+	for i := range devices {
+		if devices[i].DeviceID == deviceID {
+			device = &devices[i]
 			break
 		}
 	}
-
-	if deviceToken == "" {
-		return nil, fmt.Errorf("device not found or device token not available")
+	if device == nil || device.Token == "" {
+		return nil, ErrDeviceNotFound
+	}
+	if !deviceTypePattern.MatchString(device.Type) {
+		return nil, fmt.Errorf("unsupported device type %q", device.Type)
 	}
 
-	// Create the request payload with device type specific method
-	payload := map[string]interface{}{
-		"method":       deviceType + ".getState",
-		"targetDevice": deviceID,
-		"token":        deviceToken,
-		"timestamp":    time.Now().Unix(),
-	}
-
-	resp, err := c.makeRequest(payload)
+	method := device.Type + ".getState"
+	resp, err := call[map[string]any](ctx, c, map[string]any{
+		"method":       method,
+		"targetDevice": device.DeviceID,
+		"token":        device.Token,
+	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", method, err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		logrus.WithField("status_code", resp.StatusCode).WithField("device_id", deviceID).WithField("response_body", string(body)).Error("Device status API request failed")
-		return nil, fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body))
-	}
-
-	var statusResp YoLinkDeviceStatusResponse
-	if err := json.NewDecoder(resp.Body).Decode(&statusResp); err != nil {
-		return nil, fmt.Errorf("failed to decode device status response: %w", err)
-	}
-
-	if statusResp.Code != "000000" {
-		return nil, fmt.Errorf("API error: %s - %s", statusResp.Code, statusResp.Desc)
-	}
-
-	logrus.Infof("Successfully fetched status for device %s", deviceID)
-	return statusResp.Data, nil
+	c.logger.Info("fetched device status", "device_id", deviceID)
+	return resp.Data, nil
 }

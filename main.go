@@ -1,74 +1,67 @@
 package main
 
 import (
-	"bufio"
+	"context"
 	"fmt"
-	"io"
+	"log/slog"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 
-	"github.com/sirupsen/logrus"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func main() {
-	// Set up logging
-	logrus.SetLevel(logrus.InfoLevel)
-	logrus.SetFormatter(&logrus.TextFormatter{
-		DisableColors: false,
-		FullTimestamp: true,
-	})
+	if err := run(); err != nil {
+		slog.Error("server exited with error", "error", err)
+		os.Exit(1)
+	}
+}
 
-	// Check for required environment variables
+func run() error {
+	// stdout carries the MCP protocol, so all logging must go to stderr.
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel(os.Getenv("LOG_LEVEL"))}))
+	slog.SetDefault(logger)
+
 	clientID := os.Getenv("YOLINK_CLIENT_ID")
 	clientSecret := os.Getenv("YOLINK_CLIENT_SECRET")
 
-	// Track missing variables
-	var missingVars []string
-
+	var missing []string
 	if clientID == "" {
-		logrus.Error("Environment variables - YOLINK_CLIENT_ID: [NOT SET]")
-		missingVars = append(missingVars, "YOLINK_CLIENT_ID")
+		missing = append(missing, "YOLINK_CLIENT_ID")
 	}
-
 	if clientSecret == "" {
-		logrus.Error("Environment variables - YOLINK_CLIENT_SECRET: [NOT SET]")
-		missingVars = append(missingVars, "YOLINK_CLIENT_SECRET")
+		missing = append(missing, "YOLINK_CLIENT_SECRET")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required environment variables %v; get credentials from https://developer.yosmart.com/", missing)
 	}
 
-	// Exit early if required environment variables are missing
-	if len(missingVars) > 0 {
-		logrus.Errorf("Missing required environment variables: %v", missingVars)
-		logrus.Error("Please set the required environment variables and try again.")
-		logrus.Error("Example:")
-		logrus.Error("  export YOLINK_CLIENT_ID=\"your_client_id_here\"")
-		logrus.Error("  export YOLINK_CLIENT_SECRET=\"your_client_secret_here\"")
-		logrus.Error("Get your credentials from: https://developer.yosmart.com/")
-		os.Exit(1)
+	client, err := NewClient(clientID, clientSecret, logger)
+	if err != nil {
+		return err
 	}
 
-	// Create MCP server
-	server := NewMCPServer()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	// Set up stdin/stdout communication
-	scanner := bufio.NewScanner(os.Stdin)
-
-	logrus.Info("YoLink MCP Server starting...")
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
-		}
-
-		response, err := server.HandleRequest(line)
-		if err != nil {
-			logrus.WithError(err).Error("Error handling request")
-			continue
-		}
-
-		fmt.Println(response)
+	logger.Info("YoLink MCP server starting", "version", version)
+	if err := NewMCPServer(client).Run(ctx, &mcp.StdioTransport{}); err != nil && ctx.Err() == nil {
+		return err
 	}
+	return nil
+}
 
-	if err := scanner.Err(); err != nil && err != io.EOF {
-		logrus.WithError(err).Fatal("Error reading from stdin")
+func logLevel(s string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
 	}
 }

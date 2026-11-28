@@ -1,99 +1,67 @@
 package main
 
-// YoLink API Authentication Response
-type YoLinkAuthResponse struct {
+import "encoding/json"
+
+// apiSuccessCode is the code the YoLink API returns for a successful call.
+const apiSuccessCode = "000000"
+
+// authResponse is the YoLink OAuth token endpoint response.
+type authResponse struct {
 	AccessToken string `json:"access_token"`
 	TokenType   string `json:"token_type"`
 	ExpiresIn   int    `json:"expires_in"`
-	Code        int    `json:"code"`
-	Message     string `json:"message"`
 }
 
-// YoLink Device represents a device in the YoLink ecosystem
-type YoLinkDevice struct {
-	DeviceID       string      `json:"deviceId"`
-	DeviceUDID     string      `json:"deviceUDID"`
-	DeviceName     string      `json:"name"`
-	Token          string      `json:"token"`
-	DeviceType     string      `json:"type"`
-	ParentDeviceID interface{} `json:"parentDeviceId"`
-	ModelName      string      `json:"modelName"`
-	ServiceZone    string      `json:"serviceZone"`
+// apiDevice is a device as returned by the YoLink API. It includes the
+// per-device access token, which must never be exposed to MCP clients.
+type apiDevice struct {
+	DeviceID       string          `json:"deviceId"`
+	DeviceUDID     string          `json:"deviceUDID"`
+	Name           string          `json:"name"`
+	Token          string          `json:"token"`
+	Type           string          `json:"type"`
+	ParentDeviceID json.RawMessage `json:"parentDeviceId,omitempty"`
+	ModelName      string          `json:"modelName"`
+	ServiceZone    string          `json:"serviceZone"`
 }
 
-// YoLink Device List Response
-type YoLinkDeviceListResponse struct {
-	Code    string `json:"code"`
-	Message string `json:"message,omitempty"`
-	Time    int64  `json:"time"`
-	MsgID   int64  `json:"msgid"`
-	Method  string `json:"method"`
-	Desc    string `json:"desc"`
-	Data    struct {
-		Devices []YoLinkDevice `json:"devices"`
-	} `json:"data"`
+// Device is the public view of a YoLink device returned to MCP clients.
+// It intentionally omits the device token.
+type Device struct {
+	DeviceID       string `json:"deviceId" jsonschema:"unique device identifier"`
+	DeviceUDID     string `json:"deviceUDID,omitempty"`
+	Name           string `json:"name" jsonschema:"user-assigned device name"`
+	Type           string `json:"type" jsonschema:"device type, e.g. THSensor or DoorSensor"`
+	ParentDeviceID string `json:"parentDeviceId,omitempty"`
+	ModelName      string `json:"modelName,omitempty"`
+	ServiceZone    string `json:"serviceZone,omitempty"`
 }
 
-// YoLink Device Status Response
-type YoLinkDeviceStatusResponse struct {
-	Code    string `json:"code"`
-	Message string `json:"message,omitempty"`
-	Time    int64  `json:"time"`
-	MsgID   int64  `json:"msgid"`
-	Method  string `json:"method"`
-	Desc    string `json:"desc"`
-	Data    map[string]interface{} `json:"data"`
+func (d apiDevice) public() Device {
+	var parent string
+	// parentDeviceId may be null, a string, or absent.
+	_ = json.Unmarshal(d.ParentDeviceID, &parent)
+	return Device{
+		DeviceID:       d.DeviceID,
+		DeviceUDID:     d.DeviceUDID,
+		Name:           d.Name,
+		Type:           d.Type,
+		ParentDeviceID: parent,
+		ModelName:      d.ModelName,
+		ServiceZone:    d.ServiceZone,
+	}
 }
 
-// MCP Protocol Types
-type MCPRequest struct {
-	JSONRPC string                 `json:"jsonrpc"`
-	ID      interface{}            `json:"id"`
-	Method  string                 `json:"method"`
-	Params  map[string]interface{} `json:"params,omitempty"`
+// apiResponse is the common envelope for YoLink API responses.
+type apiResponse[T any] struct {
+	Code   string `json:"code"`
+	Time   int64  `json:"time"`
+	MsgID  int64  `json:"msgid"`
+	Method string `json:"method"`
+	Desc   string `json:"desc"`
+	Data   T      `json:"data"`
 }
 
-type MCPResponse struct {
-	JSONRPC string      `json:"jsonrpc"`
-	ID      interface{} `json:"id"`
-	Result  interface{} `json:"result,omitempty"`
-	Error   *MCPError   `json:"error,omitempty"`
-}
-
-type MCPError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-// MCP Tool Definitions
-type MCPTool struct {
-	Name        string                 `json:"name"`
-	Description string                 `json:"description"`
-	InputSchema map[string]interface{} `json:"inputSchema"`
-}
-
-type MCPCapabilities struct {
-	Tools struct {
-		ListChanged bool `json:"listChanged,omitempty"`
-	} `json:"tools,omitempty"`
-}
-
-type MCPInitializeResult struct {
-	ProtocolVersion string          `json:"protocolVersion"`
-	Capabilities    MCPCapabilities `json:"capabilities"`
-	ServerInfo      struct {
-		Name    string `json:"name"`
-		Version string `json:"version"`
-	} `json:"serverInfo"`
-}
-
-// Tool Call Types
-type MCPToolCall struct {
-	Name      string                 `json:"name"`
-	Arguments map[string]interface{} `json:"arguments,omitempty"`
-}
-
-type MCPToolResult struct {
-	Content []map[string]interface{} `json:"content"`
-	IsError bool                     `json:"isError,omitempty"`
+type deviceListData struct {
+	Devices []apiDevice `json:"devices"`
 }

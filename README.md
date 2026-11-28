@@ -12,13 +12,13 @@ This is a Model Context Protocol (MCP) server for interacting with YoLink smart 
 
 - **Device Enumeration**: List all devices in your YoLink account
 - **Device Status**: Get current status and state information for any device
-- **MCP Protocol**: Full compliance with MCP specification for seamless integration
-- **Authentication**: Secure OAuth2 authentication with YoLink API
-- **Error Handling**: Comprehensive error handling and logging
+- **MCP Protocol**: Built on the official [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk) (stdio transport, protocol version negotiation, structured tool output)
+- **Authentication**: OAuth2 client-credentials authentication with the YoLink API, with cached, auto-refreshed tokens
+- **Read-only**: Both tools are annotated read-only; per-device API tokens are never returned to the MCP client
 
 ## Prerequisites
 
-- Go 1.21 or later
+- Go 1.26 or later (the `toolchain` directive in `go.mod` selects a patched Go release automatically)
 - YoLink account with API access
 - YoLink Client ID and Client Secret
 
@@ -30,14 +30,9 @@ git clone <repository-url>
 cd yolink-mcp
 ```
 
-2. Install dependencies:
+2. Build the server:
 ```bash
-go mod tidy
-```
-
-3. Build the server:
-```bash
-go build -o yolink-mcp-server .
+go build -ldflags "-X main.version=$(git describe --tags --always)" -o yolink-mcp-server .
 ```
 
 ## Configuration
@@ -119,7 +114,23 @@ This server implements the MCP protocol and can be integrated with any MCP-compa
 
 ### Example Integration
 
-You can integrate this server with MCP clients by configuring the client to use this server as a tool provider. The server communicates via stdin/stdout using JSON-RPC messages.
+Most MCP clients (Claude Desktop, Claude Code, etc.) accept a config like:
+
+```json
+{
+  "mcpServers": {
+    "yolink": {
+      "command": "/path/to/yolink-mcp-server",
+      "env": {
+        "YOLINK_CLIENT_ID": "your_client_id_here",
+        "YOLINK_CLIENT_SECRET": "your_client_secret_here"
+      }
+    }
+  }
+}
+```
+
+The server communicates via newline-delimited JSON-RPC over stdin/stdout; logs go to stderr.
 
 ## Project Structure
 
@@ -128,7 +139,8 @@ yolink-mcp/
 ├── main.go           # Main entry point and stdin/stdout handling
 ├── mcp_server.go     # MCP protocol implementation
 ├── yolink_client.go  # YoLink API client
-├── types.go          # Data structures and type definitions
+├── types.go          # YoLink API data structures
+├── *_test.go         # Unit tests (fake YoLink API + in-memory MCP client)
 ├── go.mod            # Go module file
 └── README.md         # This file
 ```
@@ -140,10 +152,10 @@ The server includes comprehensive error handling for:
 - Authentication failures
 - Network connectivity issues
 - Invalid device IDs
-- API rate limiting
+- YoLink API error codes
 - Malformed MCP requests
 
-All errors are logged using structured logging and returned as proper MCP error responses.
+Tool failures are returned as MCP tool results with `isError: true`; errors are logged to stderr with structured logging (`log/slog`).
 
 ## Development
 
@@ -156,22 +168,20 @@ go build -o yolink-mcp-server .
 ### Running Tests
 
 ```bash
-go test ./...
+go test -race ./...
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 ```
 
 ### Logging
 
-The server uses structured logging with the following levels:
-- `INFO`: General operational information
-- `ERROR`: Error conditions and failures
-- `DEBUG`: Detailed debugging information (when enabled)
+The server logs to stderr using `log/slog`. Set `LOG_LEVEL` to `debug`, `info` (default), `warn` or `error`.
 
 ## API Reference
 
 ### YoLink API Endpoints Used
 
-- `POST /oauth/token`: Authentication
-- `POST /openapi`: Device operations (getDeviceList, getState)
+- `POST https://api.yosmart.com/open/yolink/token`: Authentication
+- `POST https://api.yosmart.com/open/yolink/v2/api`: Device operations (`Home.getDeviceList`, `<DeviceType>.getState`)
 
 ### Supported Device Types
 
